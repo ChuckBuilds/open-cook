@@ -2,7 +2,9 @@
  * Open Cook — sidebar panel (v3).
  * Independent per-item cooks on a shared grill: each probe has its own On/Wrap/
  * Sauce/Flip/Done timeline, start clock, and target. Grill temp + target + notes
- * are shared. Self-drawn SVG heat chart (no external libs).
+ * are shared. Self-drawn SVG heat chart (no external libs): legend with live
+ * values, value labels at the line ends, round axis ticks, a scale that ignores
+ * brief sensor dropouts, shaded grill target band, and hover/touch read-out.
  */
 const WINDOW_HOURS = 12;
 const pad2 = (n) => String(n).padStart(2, "0");
@@ -12,6 +14,41 @@ const toLocalInput = (ts) => {
 };
 const fmtTime = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 const esc = (s) => String(s == null ? "" : s).replace(/[<>&"]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[c]));
+// Readings to at most one decimal ("186.8", "290"); raw sensor floats can be long.
+const fmtNum = (v) => (v == null || isNaN(v) ? "—" : String(Math.round(Number(v) * 10) / 10));
+// Round axis step (1, 2, 2.5 or 5 × 10^n) giving about `n` intervals over `span`.
+const niceStep = (span, n) => {
+  const raw = Math.max(span, 1e-6) / Math.max(1, n), mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * mag >= raw) return m * mag;
+  return 10 * mag;
+};
+// Clock-aligned time ticks (every 5 / 10 / 15 / 30 min, 1 h, ...) between t0 and t1 (ms).
+const timeTicks = (t0, t1, maxLabels) => {
+  const span = Math.max(1, t1 - t0) / 60000;
+  const step = [1, 2, 5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 720].find((m) => span / m <= maxLabels) || 720;
+  const d = new Date(t0); d.setSeconds(0, 0);
+  if (step < 60) d.setMinutes(Math.ceil(d.getMinutes() / step) * step);
+  else { d.setMinutes(0); while (d.getTime() < t0 || d.getHours() % (step / 60)) d.setHours(d.getHours() + 1); }
+  const out = []; for (let t = d.getTime(); t <= t1; t += step * 60000) out.push(t);
+  return out;
+};
+// Points that are brief dropouts/spikes (lid open, probe pulled, a garbage frame):
+// far from the median of the surrounding ±3 min. Used only to choose the y-scale;
+// every point is still drawn (clipped at the plot edge).
+const SPIKE_WINDOW_MS = 3 * 60 * 1000;
+const steadyValues = (pts) => {
+  const out = []; let lo = 0, hi = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const t = pts[i].t;
+    while (pts[lo].t < t - SPIKE_WINDOW_MS) lo++;
+    while (hi + 1 < pts.length && pts[hi + 1].t <= t + SPIKE_WINDOW_MS) hi++;
+    const w = pts.slice(lo, hi + 1).map((p) => p.v).sort((a, b) => a - b);
+    const med = w[w.length >> 1];
+    const mad = w.map((v) => Math.abs(v - med)).sort((a, b) => a - b)[w.length >> 1];
+    if (Math.abs(pts[i].v - med) <= Math.max(3 * 1.4826 * mad, 15, 0.15 * Math.abs(med))) out.push(pts[i].v);
+  }
+  return out;
+};
 
 class OpenCookPanel extends HTMLElement {
   constructor() {
@@ -24,7 +61,7 @@ class OpenCookPanel extends HTMLElement {
   connectedCallback() { if (!this._built) this._build(); }
   disconnectedCallback() {
     if (this._unsub) this._unsub.then((u) => u && u());
-    this._timers.forEach(clearInterval); this._timers = [];
+    this._timers.forEach(clearInterval); this._timers = []; clearTimeout(this._tipTimer);
     if (this._onResize) window.removeEventListener("resize", this._onResize);
   }
 
@@ -32,7 +69,14 @@ class OpenCookPanel extends HTMLElement {
     this._build();
     try {
       this._unsub = this._hass.connection.subscribeMessage(
-        (msg) => { this._cook = msg; this._render(); },
+        (msg) => {
+          // History is fetched per charted sensor; the first message (or a new grill
+          // sensor / added reading) changes that set, so fetch now rather than leave
+          // the chart empty until the next 20 s refresh.
+          const before = this._entities().join("|");
+          this._cook = msg; this._render();
+          if (this._entities().join("|") !== before) this._loadHistory().then(() => this._renderChart());
+        },
         { type: "open_cook/subscribe" });
     } catch (e) {
       this.shadowRoot.getElementById("err").textContent = "Could not reach the Open Cook integration.";
@@ -129,6 +173,16 @@ class OpenCookPanel extends HTMLElement {
         button.act:active{transform:translateY(1px);}
         .card{background:var(--card-background-color,#1c1c1c);border-radius:16px;padding:14px;margin:10px 0;
           box-shadow:var(--ha-card-box-shadow,0 2px 6px rgba(0,0,0,.3));}
+        .chartbox{position:relative;}
+        .legend{display:flex;flex-wrap:wrap;gap:6px 16px;margin:0 0 8px;font-size:14px;align-items:center;}
+        .lg{display:flex;align-items:center;gap:6px;white-space:nowrap;}
+        .lg .ln{width:18px;height:0;border-top:3px solid;flex:0 0 auto;}
+        .lg .ln.dash{border-top-style:dashed;border-top-width:2px;}
+        .lg b{font-size:18px;}
+        .tip{position:absolute;pointer-events:none;background:var(--card-background-color,#1c1c1c);
+          border:1px solid var(--divider-color,#444);border-radius:10px;padding:8px 10px;font-size:13px;
+          box-shadow:0 4px 12px rgba(0,0,0,.4);white-space:nowrap;display:none;z-index:2;}
+        .tip .tr{display:flex;align-items:center;gap:6px;} .tip .tt{opacity:.7;margin-bottom:4px;}
         h2{margin:20px 0 6px;font-size:14px;opacity:.8;font-weight:600;text-transform:uppercase;letter-spacing:.04em;}
         svg{width:100%;height:auto;display:block;}
         .muted{opacity:.6;} .err{color:var(--error-color,#ff5252);padding:8px 0;}
@@ -158,6 +212,7 @@ class OpenCookPanel extends HTMLElement {
           .x{font-size:20px;padding:4px;}
           .badge{font-size:14px;padding:4px 10px;}
           label.muted{font-size:14px;}
+          .legend{font-size:15px;} .lg b{font-size:20px;} .tip{font-size:15px;}
         }
       </style>
       <div class="wrap">
@@ -165,7 +220,8 @@ class OpenCookPanel extends HTMLElement {
         <h2>Grill</h2><div class="card" id="grillCard"></div>
         <h2>Items</h2><div id="probes"></div>
         <button class="ghost" id="addProbe">+ Add item / probe</button>
-        <h2>Heat chart</h2><div class="card"><div id="chart"></div></div>
+        <h2>Heat chart</h2><div class="card"><div id="legend" class="legend"></div>
+          <div class="chartbox"><div id="chart"></div><div id="tip" class="tip"></div></div></div>
         <h2>Grill notes (shared)</h2>
         <div class="card">
           <div class="row"><input id="noteInput" class="grow" placeholder="Add a shared note (added wood, opened lid)…"/>
@@ -195,7 +251,7 @@ class OpenCookPanel extends HTMLElement {
     const c = this._cook; const cells = [];
     if (c.grill_entity) {
       const v = this._val(c.grill_entity);
-      cells.push({ k: "Grill", v: v == null ? "—" : v, u: this._unit(c.grill_entity), alert: c.grill_alert && c.grill_alert !== "ok" });
+      cells.push({ k: "Grill", v: fmtNum(v), u: this._unit(c.grill_entity), alert: c.grill_alert && c.grill_alert !== "ok" });
     }
     cells.push({ k: "Cook time", v: c.overall_elapsed_min || 0, u: "min" });
     const n = (c.probes || []).filter((p) => p.started_at).length;
@@ -209,9 +265,11 @@ class OpenCookPanel extends HTMLElement {
       if (se) se.textContent = p.started_at ? `Cooking · ${Math.floor((Date.now() / 1000 - p.started_at) / 60)} min` : "Not started";
       (p.readings || []).forEach((eid, i) => {
         const rv = this.shadowRoot.getElementById(`rv_${p.id}_${i}`);
-        if (rv) { const v = this._val(eid); rv.textContent = v == null ? "—" : v; }
+        if (rv) rv.textContent = fmtNum(this._val(eid));
       });
     });
+    // legend values tick every second too (the chart itself redraws with history)
+    this.shadowRoot.querySelectorAll("[data-lgv]").forEach((el) => { el.textContent = fmtNum(this._val(el.dataset.lgv)); });
   }
 
   _renderGrill() {
@@ -227,7 +285,7 @@ class OpenCookPanel extends HTMLElement {
       <div class="row"><label class="muted">Grill sensor</label>
         <select id="gEntity" class="grow">${entOpts}</select></div>
       ${hasGrill ? `
-      <div class="row"><b style="font-size:22px">${this._val(c.grill_entity) == null ? "—" : this._val(c.grill_entity)}</b>
+      <div class="row"><b style="font-size:22px">${fmtNum(this._val(c.grill_entity))}</b>
         <span class="muted">${esc(unit)}</span>
         ${c.grill_alert && c.grill_alert !== "ok" ? `<span class="badge" style="color:var(--error-color,#ff5252)">drift ${esc(c.grill_alert)}</span>` : ""}</div>
       <div class="row">
@@ -260,7 +318,7 @@ class OpenCookPanel extends HTMLElement {
         `<option value="${it.key}" ${it.key === p.item ? "selected" : ""}>${esc(it.label)}</option>`).join("");
       const reads = (p.reading_values || []).map((r, i) =>
         `<div class="read"><span class="swatch" style="background:${p.color}"></span><span>${esc(r.name)}</span>
-          <b id="rv_${p.id}_${i}">${r.value == null ? "—" : esc(r.value)}</b><span class="muted">${esc(r.unit || "")}</span>
+          <b id="rv_${p.id}_${i}">${esc(fmtNum(r.value))}</b><span class="muted">${esc(r.unit || "")}</span>
           <span class="x" data-rmread="${p.id}|${esc(r.entity)}" title="remove reading">✕</span></div>`).join("")
         || `<div class="muted">No readings — add a sensor below.</div>`;
       const addOpts = ['<option value="">+ add reading…</option>'].concat(
@@ -341,27 +399,47 @@ class OpenCookPanel extends HTMLElement {
     this._wireEventRows(box);
   }
 
+  _seriesName(eid) { const st = this._st(eid); return (st && st.attributes.friendly_name) || eid; }
+
   _renderChart() {
     if (!this._cook) return;
-    const c = this._cook; const host = this.shadowRoot.getElementById("chart");
+    const c = this._cook; const R = this.shadowRoot;
+    const host = R.getElementById("chart"), legend = R.getElementById("legend"), tip = R.getElementById("tip");
     // Responsive: on a phone use a taller, "zoomed-in" viewBox with bigger fonts
     // so axis numbers and markers stay legible once the SVG scales to screen width.
     const narrow = (this.clientWidth || window.innerWidth || 1000) < 640;
     const W = narrow ? 480 : 960, H = narrow ? 440 : 360;
-    const ml = narrow ? 40 : 46, mr = 12, mt = 18, mb = narrow ? 30 : 26;
-    const fAxis = narrow ? 15 : 10, fMark = narrow ? 13 : 9;
-    const ticks = narrow ? 3 : 4, wScale = narrow ? 1.6 : 1;
+    const fAxis = narrow ? 15 : 10, fMark = narrow ? 13 : 9, fEnd = narrow ? 17 : 12;
+    const ml = narrow ? 40 : 46, mr = narrow ? 66 : 70, mt = 18, mb = narrow ? 30 : 26;  // right margin holds the end labels
+    const ticks = narrow ? 5 : 6, wScale = narrow ? 1.6 : 1;
+    const itemLabel = (p) => { const it = (c.item_presets || []).find((x) => x.key === p.item); return it && p.item !== "custom" ? it.label : ""; };
+
     const series = [];
-    if (c.grill_entity) series.push({ id: c.grill_entity, color: "#fb8c00", width: 2 * wScale, dash: false, pts: (this._history[c.grill_entity] || []).slice() });
-    for (const p of c.probes || []) (p.readings || []).forEach((eid, i) =>
-      series.push({ id: eid, color: p.color, width: (i === 0 ? 2.5 : 1.2) * wScale, dash: i > 0, pts: (this._history[eid] || []).slice() }));
+    if (c.grill_entity) series.push({ id: c.grill_entity, name: "Grill", color: "#fb8c00", width: 2 * wScale, dash: false,
+      pts: (this._history[c.grill_entity] || []).slice() });
+    for (const p of c.probes || []) (p.readings || []).forEach((eid, i) => {
+      const il = itemLabel(p);
+      series.push({ id: eid, name: i === 0 ? (il && il !== p.name ? `${p.name} · ${il}` : p.name) : `${p.name} · ${this._seriesName(eid)}`,
+        color: p.color, width: (i === 0 ? 2.5 : 1.2) * wScale, dash: i > 0, pts: (this._history[eid] || []).slice(),
+        target: i === 0 ? p.target : null });
+    });
     const now = Date.now();
-    for (const s of series) { const v = this._val(s.id); if (v != null) s.pts.push({ t: now, v }); }
+    for (const s of series) {
+      s.pts.sort((a, b) => a.t - b.t);
+      s.now = this._val(s.id); s.unit = this._unit(s.id);
+      if (s.now != null) s.pts.push({ t: now, v: s.now });
+    }
+    // Legend: what each line is, with its live value (the "where am I now" answer).
+    legend.innerHTML = series.map((s) => `<span class="lg"><span class="ln ${s.dash ? "dash" : ""}" style="border-color:${s.color}"></span>
+      ${esc(s.name)} <b data-lgv="${esc(s.id)}" style="color:${s.color}">${esc(fmtNum(s.now))}</b><span class="muted">${esc(s.unit)}</span>
+      ${s.target != null ? `<span class="muted">→ ${esc(fmtNum(s.target))}</span>` : ""}</span>`).join("");
     const all = series.flatMap((s) => s.pts);
-    if (!all.length) { host.innerHTML = `<div class="muted" style="padding:24px;text-align:center">Waiting for temperature history…</div>`; return; }
+    if (!all.length) { host.innerHTML = `<div class="muted" style="padding:24px;text-align:center">Waiting for temperature history…</div>`; tip.style.display = "none"; return; }
+
+    const band = c.grill_target != null && c.grill_band != null ? c.grill_band : null;
     const targets = [];
-    if (c.grill_target != null) targets.push({ v: c.grill_target, color: "#fb8c00" });
-    (c.probes || []).forEach((p) => { if (p.target != null) targets.push({ v: p.target, color: p.color }); });
+    if (c.grill_target != null) targets.push({ v: c.grill_target, color: "#fb8c00", label: `Grill target ${fmtNum(c.grill_target)}${band != null ? ` ±${fmtNum(band)}` : ""}` });
+    (c.probes || []).forEach((p) => { if (p.target != null) targets.push({ v: p.target, color: p.color, label: `${itemLabel(p) || p.name} done ${fmtNum(p.target)}` }); });
     const markers = [];
     for (const p of c.probes || []) for (const ev of p.events || [])
       markers.push({ ts: ev.ts, color: p.color, label: narrow ? ev.label : `${p.name} · ${ev.label}` });
@@ -371,30 +449,81 @@ class OpenCookPanel extends HTMLElement {
     const starts = (c.probes || []).filter((p) => p.started_at).map((p) => p.started_at * 1000);
     const t0 = Math.min(...(starts.length ? starts : [now]), ...all.map((p) => p.t));
     const t1 = Math.max(now, ...all.map((p) => p.t));
-    let vmin = Math.min(...all.map((p) => p.v), ...targets.map((t) => t.v));
-    let vmax = Math.max(...all.map((p) => p.v), ...targets.map((t) => t.v));
-    const pad = Math.max(5, (vmax - vmin) * 0.1); vmin -= pad; vmax += pad;
-    const X = (t) => ml + ((t - t0) / Math.max(1, t1 - t0)) * (W - ml - mr);
-    const Y = (v) => mt + (1 - (v - vmin) / Math.max(1e-6, vmax - vmin)) * (H - mt - mb);
+    // y-scale from the steady readings (brief dropouts ignored) plus targets / band, snapped to round ticks.
+    const steady = series.flatMap((s) => steadyValues(s.pts));
+    const scaleVals = (steady.length ? steady : all.map((p) => p.v)).concat(targets.map((t) => t.v));
+    if (band != null) scaleVals.push(c.grill_target - band, c.grill_target + band);
+    let vmin = Math.min(...scaleVals), vmax = Math.max(...scaleVals);
+    const pad = Math.max(2, (vmax - vmin) * 0.05); vmin -= pad; vmax += pad;
+    const step = niceStep(vmax - vmin, ticks);
+    vmin = Math.floor(vmin / step) * step; vmax = Math.ceil(vmax / step) * step;
+    const pw = W - ml - mr, ph = H - mt - mb;
+    const X = (t) => ml + ((t - t0) / Math.max(1, t1 - t0)) * pw;
+    const Y = (v) => mt + (1 - (v - vmin) / Math.max(1e-6, vmax - vmin)) * ph;
     const path = (pts) => pts.length ? "M" + pts.map((p) => `${X(p.t).toFixed(1)},${Y(p.v).toFixed(1)}`).join(" L") : "";
 
     let g = "";
-    for (let i = 0; i <= ticks; i++) { const v = vmin + (i / ticks) * (vmax - vmin), y = Y(v);
+    for (let v = vmin; v <= vmax + step / 2; v += step) { const y = Y(v);
       g += `<line x1="${ml}" y1="${y}" x2="${W - mr}" y2="${y}" stroke="var(--divider-color,#333)" stroke-width="0.5"/>
-        <text x="${ml - 5}" y="${y + fAxis / 3}" text-anchor="end" font-size="${fAxis}" fill="var(--secondary-text-color,#999)">${Math.round(v)}</text>`; }
-    for (let i = 0; i <= ticks; i++) { const t = t0 + (i / ticks) * (t1 - t0);
-      g += `<text x="${X(t)}" y="${H - 8}" text-anchor="middle" font-size="${fAxis}" fill="var(--secondary-text-color,#999)">${fmtTime(t / 1000)}</text>`; }
-    let tl = ""; for (const t of targets) { const y = Y(t.v);
-      tl += `<line x1="${ml}" y1="${y}" x2="${W - mr}" y2="${y}" stroke="${t.color}" stroke-width="${1 * wScale}" stroke-dasharray="4 4" opacity="0.7"/>`; }
+        <text x="${ml - 5}" y="${y + fAxis / 3}" text-anchor="end" font-size="${fAxis}" fill="var(--secondary-text-color,#999)">${fmtNum(v)}</text>`; }
+    for (const t of timeTicks(t0, t1, narrow ? 4 : 7)) { const x = X(t);
+      g += `<line x1="${x}" y1="${mt}" x2="${x}" y2="${H - mb}" stroke="var(--divider-color,#333)" stroke-width="0.5" opacity="0.5"/>
+        <text x="${x}" y="${H - 8}" text-anchor="middle" font-size="${fAxis}" fill="var(--secondary-text-color,#999)">${fmtTime(t / 1000)}</text>`; }
+    let tl = "";
+    if (band != null) { const y1 = Y(c.grill_target + band), y2 = Y(c.grill_target - band);
+      tl += `<rect x="${ml}" y="${Math.min(y1, y2)}" width="${pw}" height="${Math.abs(y2 - y1)}" fill="#fb8c00" opacity="0.10"/>`; }
+    for (const t of targets) { const y = Y(t.v);
+      tl += `<line x1="${ml}" y1="${y}" x2="${W - mr}" y2="${y}" stroke="${t.color}" stroke-width="${1 * wScale}" stroke-dasharray="4 4" opacity="0.8"/>
+        <text x="${ml + 4}" y="${y - 3}" font-size="${fMark}" fill="${t.color}" opacity="0.9">${esc(t.label)}</text>`; }
     // markers with staggered label rows so they don't overlap on a narrow chart
     let mk = ""; let mi = 0;
     for (const ev of markers) { const x = X(ev.ts * 1000); if (x < ml || x > W - mr) continue;
       const ly = mt + fMark + (mi % 3) * (fMark + 2); mi++;
       const anchor = x > W - mr - 60 ? "end" : "start"; const dx = anchor === "end" ? -3 : 3;
-      mk += `<line x1="${x}" y1="${mt}" x2="${x}" y2="${H - mb}" stroke="${ev.color}" stroke-width="${1.5 * wScale}" stroke-dasharray="3 3"/>
+      mk += `<line x1="${x}" y1="${mt}" x2="${x}" y2="${H - mb}" stroke="${ev.color}" stroke-width="${1.2 * wScale}" stroke-dasharray="3 3" opacity="0.6"/>
         <text x="${x + dx}" y="${ly}" text-anchor="${anchor}" font-size="${fMark}" fill="${ev.color}">${esc(ev.label)}</text>`; }
     const lines = series.map((s) => `<path d="${path(s.pts)}" fill="none" stroke="${s.color}" stroke-width="${s.width}" ${s.dash ? 'stroke-dasharray="4 3"' : ""} stroke-linejoin="round"/>`).join("");
-    host.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${g}${tl}${mk}${lines}</svg>`;
+    // Current value at the end of each line, nudged apart so labels never overlap.
+    const ends = series.filter((s) => s.now != null).map((s) => ({ s, y: Math.min(Math.max(Y(s.now), mt + fEnd / 2), H - mb) }))
+      .sort((a, b) => a.y - b.y);
+    for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + fEnd + 2);
+    for (let i = ends.length - 1; i >= 0; i--) {
+      const maxY = i === ends.length - 1 ? H - mb : ends[i + 1].y - fEnd - 2;
+      if (ends[i].y > maxY) ends[i].y = maxY;
+    }
+    const endLbl = ends.map(({ s, y }) => { const vy = Math.min(Math.max(Y(s.now), mt), H - mb);
+      return `<circle cx="${W - mr}" cy="${vy}" r="${3 * wScale}" fill="${s.color}"/>
+        <text x="${W - mr + 6}" y="${y + fEnd / 3}" font-size="${fEnd}" font-weight="700" fill="${s.color}">${fmtNum(s.now)}${esc(s.unit.replace(/\s/g, ""))}</text>`; }).join("");
+    host.innerHTML = `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" style="touch-action:pan-y">
+      ${g}<svg x="${ml}" y="${mt}" width="${pw}" height="${ph}" viewBox="${ml} ${mt} ${pw} ${ph}" overflow="hidden">${tl}${mk}${lines}</svg>${endLbl}
+      <line id="xhair" x1="0" y1="${mt}" x2="0" y2="${H - mb}" stroke="var(--primary-text-color,#eee)" stroke-width="${wScale}" opacity="0.5" visibility="hidden"/>
+      <rect id="hit" x="${ml}" y="${mt}" width="${pw}" height="${ph}" fill="transparent"/></svg>`;
+
+    // Hover / touch read-out: nearest reading of every line at the pointer's time.
+    // (Nested <svg> above clips readings that fall off the scale; no clipPath id to resolve in the shadow DOM.)
+    const svg = host.querySelector("svg"), xhair = svg.querySelector("#xhair"), hit = svg.querySelector("#hit");
+    const nearest = (pts, t) => { let lo = 0, hi = pts.length - 1;
+      while (lo < hi) { const m = (lo + hi) >> 1; if (pts[m].t < t) lo = m + 1; else hi = m; }
+      return lo > 0 && Math.abs(pts[lo - 1].t - t) < Math.abs(pts[lo].t - t) ? pts[lo - 1] : pts[lo]; };
+    const show = (sx) => {
+      const x = Math.min(Math.max(sx, ml), W - mr), t = t0 + ((x - ml) / pw) * (t1 - t0);
+      xhair.setAttribute("x1", x); xhair.setAttribute("x2", x); xhair.setAttribute("visibility", "visible");
+      const rows = series.filter((s) => s.pts.length).map((s) => { const p = nearest(s.pts, t);
+        return `<div class="tr"><span class="swatch" style="background:${s.color}"></span>${esc(s.name)} <b>${esc(fmtNum(p.v))}</b><span class="muted">${esc(s.unit)}</span></div>`; }).join("");
+      tip.innerHTML = `<div class="tt">${fmtTime(t / 1000)}</div>${rows}`; tip.style.display = "block";
+      const box = host.getBoundingClientRect(), px = (x / W) * box.width;
+      const left = px + 12 + tip.offsetWidth > box.width ? px - 12 - tip.offsetWidth : px + 12;
+      tip.style.left = `${Math.max(0, left)}px`; tip.style.top = "8px";
+      this._hoverX = x;
+    };
+    const toSvgX = (e) => { const r = svg.getBoundingClientRect(); return ((e.clientX - r.left) / r.width) * W; };
+    hit.addEventListener("pointermove", (e) => show(toSvgX(e)));
+    hit.addEventListener("pointerdown", (e) => show(toSvgX(e)));
+    const hide = () => { xhair.setAttribute("visibility", "hidden"); tip.style.display = "none"; this._hoverX = null; };
+    // Mouse: hide on leave. Touch: leave fires on lift, so keep the read-out up for a few seconds.
+    hit.addEventListener("pointerleave", (e) => { clearTimeout(this._tipTimer);
+      if (e.pointerType === "mouse") hide(); else this._tipTimer = setTimeout(hide, 4000); });
+    if (this._hoverX != null) show(this._hoverX); else tip.style.display = "none";  // survive the 20 s redraw
   }
 }
 

@@ -47,7 +47,12 @@ temperature entities; it has no dependency on any particular thermometer.
 - **Editable cook log** — tap *edit* on any logged action to fix its **time** or
   label after the fact (for when you couldn't get to your phone right away).
 - **Heat chart** drawn inline (no extra cards/plugins): grill + every probe
-  reading, dashed target lines, and a labelled marker at each event.
+  reading, dashed target lines, and a labelled marker at each event. A legend
+  names every line with its **live value**, the current reading is labelled at
+  the end of each line, the grill's target ± band is shaded, and hovering (or
+  tapping on a phone) reads out every temperature at that moment. Axis ticks
+  are round numbers and clock times, and a brief sensor dropout (lid open,
+  probe moved) no longer squashes the scale: it runs off the bottom edge.
 - **Entities & services** for automations/voice: a *Reset Cook* button,
   `sensor.cook_stage` / `sensor.cook_elapsed`, and the services below.
 
@@ -84,3 +89,11 @@ automation:
   doesn't convert. Set the target in that same unit.
 - The chart pulls history from the HA recorder (default 12 h window).
 - Not affiliated with ChefsTemp.
+
+## Development
+
+- `node tests/panel_helpers_test.mjs` checks the chart's scale, time-tick and
+  dropout helpers (no dependencies).
+- `dev/panel-preview.html` renders the panel offline with a fake `hass` and
+  synthetic cook data; open it in a browser and add `?s=two`, `?s=celsius`,
+  `?s=empty`, … to try other scenarios.
