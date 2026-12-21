@@ -37,6 +37,12 @@ reset:
   name: Reset cook
   description: Clear all items' timelines and grill notes.
 
+clear_chart:
+  name: Clear heat chart
+  description: Hide heat-chart history before now (e.g. after bad probe readings). Doesn't touch HA history.
+  fields:
+    show_all: { name: Show all, description: Undo, so the full 12h window shows again., default: false, selector: { boolean: } }
+
 set_target:
   name: Set first probe target
   fields:

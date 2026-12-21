@@ -73,6 +73,7 @@ class CookManager:
         self.grill_target: float | None = None
         self.grill_band: float = DEFAULT_GRILL_BAND
         self._grill_alert: str = "ok"
+        self.chart_since: float | None = None   # heat chart hides history before this
         self._seq: int = 1
         # runtime
         self._listeners: list[Callable[[], None]] = []
@@ -103,6 +104,7 @@ class CookManager:
             self.grill_band = data.get("grill_band", DEFAULT_GRILL_BAND)
             self._grill_alert = data.get("grill_alert", "ok")
             self._seq = data.get("seq", 1)
+            self.chart_since = data.get("chart_since")
         # grill entity: a persisted value wins (incl. an explicit None after the
         # user clears it in-app); otherwise seed once from the config entry.
         if data and "grill_entity" in data:
@@ -136,6 +138,7 @@ class CookManager:
             "grill_band": self.grill_band,
             "grill_alert": self._grill_alert,
             "seq": self._seq,
+            "chart_since": self.chart_since,
         })
 
     # ----- listeners -----
@@ -230,6 +233,12 @@ class CookManager:
             p["target_reached_at"] = None
         self.notes = []
         self._grill_alert = "ok"
+        self.chart_since = _now()
+        await self._changed()
+
+    async def async_clear_chart(self, show_all: bool = False) -> None:
+        """Start the heat chart fresh from now (or show the full window again)."""
+        self.chart_since = None if show_all else _now()
         await self._changed()
 
     # ----- probes -----
@@ -415,6 +424,7 @@ class CookManager:
             "grill_target": self.grill_target,
             "grill_band": self.grill_band,
             "grill_alert": self._grill_alert,
+            "chart_since": self.chart_since,
             "overall_elapsed_min": self._elapsed(min(starts)) if starts else 0,
             "any_cooking": self._any_cooking,
             "probes": probes,

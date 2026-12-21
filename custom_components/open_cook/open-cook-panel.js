@@ -7,6 +7,9 @@
  * brief sensor dropouts, shaded grill target band, and hover/touch read-out.
  */
 const WINDOW_HOURS = 12;
+// Readings outside this range are probe glitches (disconnects report e.g. 129000 / -12000).
+const PLAUSIBLE_MIN = -50, PLAUSIBLE_MAX = 1500;
+const plausible = (v) => v >= PLAUSIBLE_MIN && v <= PLAUSIBLE_MAX;
 const pad2 = (n) => String(n).padStart(2, "0");
 const toLocalInput = (ts) => {
   const d = new Date(ts * 1000);
@@ -58,7 +61,10 @@ class OpenCookPanel extends HTMLElement {
     this._unsub = null; this._timers = []; this._editingEvent = null; this._built = false;
   }
   set hass(hass) { const f = !this._hass; this._hass = hass; if (f) this._init(); else this._paintLive(); }
+  set narrow(n) { this._narrow = n; }
   connectedCallback() { if (!this._built) this._build(); }
+  // Same event ha-menu-button fires: opens the sidebar drawer on phones / the companion app.
+  _toggleMenu() { this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true })); }
   disconnectedCallback() {
     if (this._unsub) this._unsub.then((u) => u && u());
     this._timers.forEach(clearInterval); this._timers = []; clearTimeout(this._tipTimer);
@@ -104,7 +110,7 @@ class OpenCookPanel extends HTMLElement {
       const out = {};
       for (const id of ids) out[id] = (res[id] || [])
         .map((r) => ({ t: r.lu != null ? r.lu * 1000 : Date.parse(r.last_updated), v: parseFloat(r.s != null ? r.s : r.state) }))
-        .filter((p) => !isNaN(p.v) && !isNaN(p.t));
+        .filter((p) => !isNaN(p.v) && !isNaN(p.t) && plausible(p.v));
       this._history = out;
     } catch (e) {}
   }
@@ -154,6 +160,14 @@ class OpenCookPanel extends HTMLElement {
       <style>
         :host{display:block;height:100%;overflow:auto;background:var(--primary-background-color,#111);
           color:var(--primary-text-color,#eee);font-family:var(--paper-font-body1_-_font-family,Roboto,system-ui,sans-serif);}
+        .toolbar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:4px;height:56px;
+          padding:0 4px;padding-top:env(safe-area-inset-top);box-sizing:content-box;
+          background:var(--app-header-background-color,var(--primary-color,#03a9f4));
+          color:var(--app-header-text-color,#fff);border-bottom:var(--app-header-border-bottom,none);}
+        .toolbar .title{font-size:20px;font-weight:400;margin-left:8px;}
+        .menubtn{background:none;border:0;color:inherit;width:48px;height:48px;border-radius:50%;
+          cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0;}
+        .menubtn:active{background:rgba(255,255,255,.15);}
         .wrap{max-width:1000px;margin:0 auto;padding:16px;box-sizing:border-box;}
         .top{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px;}
         .stat{background:var(--card-background-color,#1c1c1c);border-radius:14px;padding:12px 16px;min-width:88px;
@@ -215,13 +229,23 @@ class OpenCookPanel extends HTMLElement {
           .legend{font-size:15px;} .lg b{font-size:20px;} .tip{font-size:15px;}
         }
       </style>
+      <div class="toolbar">
+        <button class="menubtn" id="menuBtn" title="Menu" aria-label="Open Home Assistant menu">
+          <svg viewBox="0 0 24 24" width="24" height="24" style="width:24px"><path fill="currentColor" d="M3,6H21V8H3V6M3,11H21V13H3V11M3,16H21V18H3V16Z"/></svg></button>
+        <div class="title">Open Cook</div>
+      </div>
       <div class="wrap">
         <div id="stats" class="top"></div>
         <h2>Grill</h2><div class="card" id="grillCard"></div>
         <h2>Items</h2><div id="probes"></div>
         <button class="ghost" id="addProbe">+ Add item / probe</button>
         <h2>Heat chart</h2><div class="card"><div id="legend" class="legend"></div>
-          <div class="chartbox"><div id="chart"></div><div id="tip" class="tip"></div></div></div>
+          <div class="chartbox"><div id="chart"></div><div id="tip" class="tip"></div></div>
+          <div class="row" style="justify-content:flex-end">
+            <span class="muted" id="chartSince" style="font-size:13px;margin-right:auto"></span>
+            <button class="ghost" id="chartRefresh">Refresh</button>
+            <button class="ghost" id="chartAll">Show all</button>
+            <button class="ghost" id="chartClear">Clear chart</button></div></div>
         <h2>Grill notes (shared)</h2>
         <div class="card">
           <div class="row"><input id="noteInput" class="grow" placeholder="Add a shared note (added wood, opened lid)…"/>
@@ -239,6 +263,10 @@ class OpenCookPanel extends HTMLElement {
     R.getElementById("noteInput").onkeydown = (e) => { if (e.key === "Enter") R.getElementById("noteAdd").onclick(); };
     R.getElementById("resetBtn").onclick = () => this._reset();
     R.getElementById("addProbe").onclick = () => this._addProbe();
+    R.getElementById("menuBtn").onclick = () => this._toggleMenu();
+    R.getElementById("chartClear").onclick = () => this._svc("clear_chart");
+    R.getElementById("chartAll").onclick = () => this._svc("clear_chart", { show_all: true });
+    R.getElementById("chartRefresh").onclick = () => this._loadHistory().then(() => this._renderChart());
   }
 
   _render() {
@@ -427,8 +455,14 @@ class OpenCookPanel extends HTMLElement {
     for (const s of series) {
       s.pts.sort((a, b) => a.t - b.t);
       s.now = this._val(s.id); s.unit = this._unit(s.id);
-      if (s.now != null) s.pts.push({ t: now, v: s.now });
+      if (s.now != null && plausible(s.now)) s.pts.push({ t: now, v: s.now });
     }
+    const since = c.chart_since ? c.chart_since * 1000 : null;
+    if (since) for (const s of series) s.pts = s.pts.filter((p) => p.t >= since);
+    const sinceEl = this.shadowRoot.getElementById("chartSince");
+    if (sinceEl) sinceEl.textContent = since ? `Showing since ${fmtTime(c.chart_since)}` : "";
+    const allBtn = this.shadowRoot.getElementById("chartAll");
+    if (allBtn) allBtn.style.display = since ? "" : "none";
     // Legend: what each line is, with its live value (the "where am I now" answer).
     legend.innerHTML = series.map((s) => `<span class="lg"><span class="ln ${s.dash ? "dash" : ""}" style="border-color:${s.color}"></span>
       ${esc(s.name)} <b data-lgv="${esc(s.id)}" style="color:${s.color}">${esc(fmtNum(s.now))}</b><span class="muted">${esc(s.unit)}</span>
@@ -447,7 +481,8 @@ class OpenCookPanel extends HTMLElement {
     markers.sort((a, b) => a.ts - b.ts);
 
     const starts = (c.probes || []).filter((p) => p.started_at).map((p) => p.started_at * 1000);
-    const t0 = Math.min(...(starts.length ? starts : [now]), ...all.map((p) => p.t));
+    let t0 = Math.min(...(starts.length ? starts : [now]), ...all.map((p) => p.t));
+    if (since) t0 = Math.max(t0, Math.min(since, now - 60000));
     const t1 = Math.max(now, ...all.map((p) => p.t));
     // y-scale from the steady readings (brief dropouts ignored) plus targets / band, snapped to round ticks.
     const steady = series.flatMap((s) => steadyValues(s.pts));

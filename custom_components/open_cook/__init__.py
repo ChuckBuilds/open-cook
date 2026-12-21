@@ -129,6 +129,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
         if mgr:
             await mgr.async_reset()
 
+    async def _clear_chart(call: ServiceCall) -> None:
+        mgr = _manager_for(hass, call)
+        if mgr:
+            await mgr.async_clear_chart(call.data.get("show_all", False))
+
     async def _set_target(call: ServiceCall) -> None:
         mgr = _manager_for(hass, call)
         if mgr:
@@ -187,6 +192,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
     reg(DOMAIN, "delete_event", _delete_event, schema=vol.Schema({
         vol.Required("id"): cv.string, vol.Optional("entry_id"): cv.string}))
     reg(DOMAIN, "reset", _reset, schema=vol.Schema({vol.Optional("entry_id"): cv.string}))
+    reg(DOMAIN, "clear_chart", _clear_chart, schema=vol.Schema({
+        vol.Optional("show_all", default=False): cv.boolean, vol.Optional("entry_id"): cv.string}))
     reg(DOMAIN, "set_target", _set_target, schema=vol.Schema({
         vol.Required("target"): vol.Coerce(float), vol.Optional("entry_id"): cv.string}))
     reg(DOMAIN, "set_grill_target", _set_grill_target, schema=vol.Schema({
